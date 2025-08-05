@@ -31,7 +31,7 @@ void process_document(const std::string& doc,
   out << std::endl;
 }
 
-int main(int /*argc*/, char** /*argv*/) {
+int main(void) {
   std::vector<std::string> docs = {/*...*/};
   std::ofstream out("tokens.txt");
   size_t chars = 0, tokens = 0, i = 0;
