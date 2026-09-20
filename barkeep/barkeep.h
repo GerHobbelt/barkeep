@@ -1,4 +1,4 @@
-// Copyright 2024 Ozan İrsoy
+// Copyright 2026 Ozan İrsoy
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -230,17 +230,13 @@ class AsyncDisplayer {
       display_();
       while (true) {
         bool done = false;
-        auto interval = interval_;
-        auto start = std::chrono::steady_clock::now();
+        auto deadline = std::chrono::steady_clock::now() + interval_;
         {
           std::unique_lock lock(done_m_);
           done = done_;
-          while (not done and interval >= Duration{0.}) {
-            done_cv_.wait_for(lock, interval);
-            auto end = std::chrono::steady_clock::now();
-            auto elapsed = end - start;
-            interval -= std::chrono::duration_cast<Duration>(elapsed);
-            if (interval > Duration{0.}) {
+          while (not done and std::chrono::steady_clock::now() < deadline) {
+            done_cv_.wait_until(lock, deadline);
+            if (std::chrono::steady_clock::now() < deadline) {
               // early wake-up, display again
               if (not no_tty_) { display_(/*redraw=*/true); }
             }
@@ -261,7 +257,10 @@ class AsyncDisplayer {
   /// End the display.
   virtual void done() {
     if (not running()) { return; } // noop if already done() before
-    done_ = true;
+    {
+      std::lock_guard lock(done_m_);
+      done_ = true;
+    }
     done_cv_.notify_all();
     join();
   }
@@ -408,9 +407,9 @@ class AnimationDisplay : public BaseDisplay {
       auto& stills_pair = animation_stills_[idx];
       stills_ = stills_pair.first;
       def_interval_ = Duration(stills_pair.second);
-      frame_ = stills_.size() - 1; // start at the last frame,
-                                   // it will be incremented
     }
+    frame_ = stills_.size() - 1; // start at the last frame,
+                                 // it will be incremented
     displayer_->interval(as_duration(cfg.interval) == Duration{0}
                              ? default_interval_(cfg.no_tty)
                              : as_duration(cfg.interval));
@@ -445,7 +444,15 @@ class StatusDisplay : public AnimationDisplay {
   }
 
  public:
-  StatusDisplay(const AnimationConfig& cfg = {}) : AnimationDisplay(cfg) {
+  StatusDisplay(const AnimationConfig& cfg = {})
+      : AnimationDisplay([&] {
+          // Suppress base auto-show so that the display thread only starts
+          // once StatusDisplay's vtable (and its synchronized render_) is in
+          // place.
+          AnimationConfig c = cfg;
+          c.show = false;
+          return c;
+        }()) {
     if (cfg.show) { show(); }
   }
   ~StatusDisplay() { done(); }
@@ -610,29 +617,42 @@ class Speedometer {
   using Time = std::chrono::time_point<Clock>;
 
   double progress_increment_sum_ = 0; // (weighted) sum of progress increments
-  Duration duration_increment_sum_{}; // (weighted) sum of duration increments
+  Duration duration_increment_sum_{}; // (weighted) sum of inter-increment gaps
 
-  Time last_start_time_;
-  ValueType last_progress_;
+  Time last_increment_time_;
+  ValueType last_progress_{};
 
  public:
   double speed() {
     Time now = Clock::now();
-    Duration dur = now - last_start_time_;
-    last_start_time_ = now;
 
     ValueType progress_copy =
         progress_provider_.load(); // to avoid progress_ changing below
     SignedType progress_increment =
         SignedType(progress_copy) - SignedType(last_progress_);
-    last_progress_ = progress_copy;
 
-    progress_increment_sum_ =
-        (1 - discount_) * progress_increment_sum_ + progress_increment;
-    duration_increment_sum_ = (1 - discount_) * duration_increment_sum_ + dur;
-    return duration_increment_sum_.count() == 0
-               ? 0
-               : progress_increment_sum_ / duration_increment_sum_.count();
+    if (progress_increment != 0) {
+      Duration gap = now - last_increment_time_;
+      progress_increment_sum_ =
+          (1 - discount_) * progress_increment_sum_ + progress_increment;
+      duration_increment_sum_ = (1 - discount_) * duration_increment_sum_ + gap;
+      last_progress_ = progress_copy;
+      last_increment_time_ = now;
+    }
+
+    if (duration_increment_sum_.count() == 0) { return 0; }
+    double base_speed =
+        progress_increment_sum_ / duration_increment_sum_.count();
+
+    // If we've been waiting longer than the EWMA inter-increment gap implies,
+    // the true speed must be at most 1/current_wait in magnitude, otherwise
+    // we would have already seen another increment. Clamp accordingly so the
+    // reported speed decays when increments stop.
+    Duration current_wait = now - last_increment_time_;
+    if (std::abs(base_speed) * current_wait.count() > 1.0) {
+      return std::copysign(1.0 / current_wait.count(), base_speed);
+    }
+    return base_speed;
   }
 
   /// Write speed to given output stream. Speed is a double (written with
@@ -655,11 +675,10 @@ class Speedometer {
     *out << s;
   }
 
-  /// Start computing the speed based on the amount of change in progress.
+  /// Start computing the speed based on time between progress increments.
   void start() {
     last_progress_ = progress_provider_.load();
-    ;
-    last_start_time_ = Clock::now();
+    last_increment_time_ = Clock::now();
   }
 
   /// Constructor.
@@ -944,7 +963,7 @@ class ProgressBarDisplay : public BaseDisplay {
   /// Progress width is expanded (and right justified) to match width of total.
   void render_counts_(const std::string& end = " ") {
     std::stringstream ss, totals;
-    if (std::is_floating_point_v<ProgressProvider>) {
+    if constexpr (std::is_floating_point_v<value_t<ProgressProvider>>) {
       ss << std::fixed << std::setprecision(2);
       totals << std::fixed << std::setprecision(2);
     }
@@ -1167,6 +1186,9 @@ class CompositeDisplay : public BaseDisplay {
   CompositeDisplay(const std::vector<std::shared_ptr<BaseDisplay>>& displays,
                    std::string delim = " ")
       : delim_(std::move(delim)), displays_(displays) {
+    if (displays_.empty()) {
+      throw std::runtime_error("Cannot create composite from empty displays!");
+    }
     for (auto& display : displays_) {
       if (display->displayer_->running()) {
         throw std::runtime_error("Cannot combine running displays!");
@@ -1183,10 +1205,14 @@ class CompositeDisplay : public BaseDisplay {
       display->displayer_->out(&front->out());
     }
     displayer_->parent(this);
-    // show();
   }
 
-  ~CompositeDisplay() { done(); }
+  ~CompositeDisplay() {
+    done();
+    // Restore the front child as the shared displayer's parent, in case
+    // children outlive this composite.
+    displayer_->parent(displays_.front().get());
+  }
 };
 
 /// Convenience factory function to create a shared_ptr to CompositeDisplay.
