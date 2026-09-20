@@ -15,8 +15,8 @@
 #ifndef BARKEEP_H
 #define BARKEEP_H
 
-#include <atomic>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -501,7 +501,9 @@ struct Provider<std::atomic<T>> {
   Provider(const Provider&) = default;
   Provider& operator=(const Provider&) = default;
 
-  [[nodiscard]] T load() const noexcept { return ptr_->load(std::memory_order_relaxed); }
+  [[nodiscard]] T load() const noexcept {
+    return ptr_->load(std::memory_order_relaxed);
+  }
 
   [[nodiscard]] bool ok() const noexcept { return ptr_; }
 
@@ -531,7 +533,9 @@ struct ReasonablyInvocable {
 };
 
 template <typename T>
-struct ReasonablyInvocable<T, std::enable_if_t<!std::is_same_v<void, std::invoke_result_t<T>>>> {
+struct ReasonablyInvocable<
+    T,
+    std::enable_if_t<!std::is_same_v<void, std::invoke_result_t<T>>>> {
   constexpr static auto value = true;
 };
 
@@ -787,7 +791,8 @@ class CounterDisplay : public BaseDisplay {
   /// Constructor.
   /// @param progress Variable to be monitored and displayed
   /// @param cfg      Counter parameters
-  CounterDisplay(provider_t<Progress> progress_provider, const CounterConfig& cfg = {})
+  CounterDisplay(provider_t<Progress> progress_provider,
+                 const CounterConfig& cfg = {})
       : BaseDisplay(cfg.out,
                     as_duration(cfg.interval),
                     cfg.message,
@@ -806,27 +811,27 @@ class CounterDisplay : public BaseDisplay {
   }
 
   CounterDisplay(Progress* progress_provider, const CounterConfig& cfg = {})
-    : CounterDisplay(provider_t<Progress>(progress_provider), cfg)
-  {}
+      : CounterDisplay(provider_t<Progress>(progress_provider), cfg) {}
 
   CounterDisplay(Progress progress_provider, const CounterConfig& cfg = {})
-    : CounterDisplay(provider_t<Progress>(std::move(progress_provider)), cfg)
-  {}
+      : CounterDisplay(provider_t<Progress>(std::move(progress_provider)),
+                       cfg) {}
 
   ~CounterDisplay() { done(); }
 };
 
 /// Convenience factory function to create a shared_ptr to CounterDisplay.
 /// Prefer this to constructing CounterDisplay directly.
-template <typename Progress,
-          typename ProgressProvider = provider_t<Progress>,
-          typename std::enable_if_t<ReasonablyInvocableV<Progress>, bool> = true>
+template <
+    typename Progress,
+    typename ProgressProvider = provider_t<Progress>,
+    typename std::enable_if_t<ReasonablyInvocableV<Progress>, bool> = true>
 auto Counter(Progress&& progress, const CounterConfig& cfg = {}) {
-  return std::make_shared<CounterDisplay<Progress>>(std::forward<Progress>(progress), cfg);
+  return std::make_shared<CounterDisplay<Progress>>(
+      std::forward<Progress>(progress), cfg);
 }
 
-template <typename Progress,
-          typename ProgressProvider = provider_t<Progress>>
+template <typename Progress, typename ProgressProvider = provider_t<Progress>>
 auto Counter(Progress* progress, const CounterConfig& cfg = {}) {
   return std::make_shared<CounterDisplay<Progress>>(progress, cfg);
 }
@@ -835,7 +840,8 @@ auto Counter(Progress* progress, const CounterConfig& cfg = {}) {
 template <typename ValueType>
 struct ProgressBarConfig {
   std::ostream* out = &std::cout; ///< output stream
-  ValueType total = 100;          ///< total amount of work for a full bar
+  ValueType total = 100;          ///< total amount of work for a full bar.
+                                  ///< A total of 0 is immediately complete.
   std::string format = "";        ///< format string for the entire progress bar
   std::string message = "";       ///< message to display with the bar
 
@@ -882,10 +888,15 @@ class ProgressBarDisplay : public BaseDisplay {
         progress_provider_.load(); // to avoid progress_ changing
                                    // during computations below
     bool complete = progress_copy >= total_;
-    int on = int(ValueType(width_) * progress_copy / total_);
-    size_t partial = size_t(ValueType(bar_parts_.fill.size()) *
-                                ValueType(width_) * progress_copy / total_ -
-                            ValueType(bar_parts_.fill.size()) * ValueType(on));
+    int on = (total_ == ValueType(0))
+                 ? int(width_)
+                 : int(ValueType(width_) * progress_copy / total_);
+    size_t partial =
+        (total_ == ValueType(0))
+            ? 0
+            : size_t(ValueType(bar_parts_.fill.size()) * ValueType(width_) *
+                         progress_copy / total_ -
+                     ValueType(bar_parts_.fill.size()) * ValueType(on));
     if (on >= int(width_)) {
       on = width_;
       partial = 0;
@@ -949,7 +960,10 @@ class ProgressBarDisplay : public BaseDisplay {
     std::stringstream ss;
     ss << std::fixed << std::setprecision(2);
     ss.width(6);
-    ss << std::right << progress_provider_.load() * 100. / total_ << "%" << end;
+    double percent = (total_ == ValueType(0))
+                         ? 100.
+                         : progress_provider_.load() * 100. / total_;
+    ss << std::right << percent << "%" << end;
     out() << ss.str();
   }
 
@@ -963,7 +977,8 @@ class ProgressBarDisplay : public BaseDisplay {
       std::stringstream bar_ss;
       render_progress_bar_(&bar_ss);
 
-      double percent = progress * 100. / total_;
+      double percent =
+          (total_ == value_t<Progress>(0)) ? 100. : progress * 100. / total_;
 
       if (speedom_) {
         fmt::print(out(),
@@ -1005,7 +1020,8 @@ class ProgressBarDisplay : public BaseDisplay {
       render_progress_bar_(&bar_ss);
       std::string bar = bar_ss.str();
 
-      double percent = progress * 100. / total_;
+      double percent =
+          (total_ == value_t<Progress>(0)) ? 100. : progress * 100. / total_;
       auto speed = speedom_ ? speedom_->speed() : std::nan("");
 
       out() << std::vformat(format_,
@@ -1090,30 +1106,31 @@ class ProgressBarDisplay : public BaseDisplay {
     if (cfg.show) { show(); }
   }
 
-  ProgressBarDisplay(Progress* progress_provider, const ProgressBarConfig<ValueType>& cfg = {})
-    : ProgressBarDisplay(provider_t<Progress>(progress_provider), cfg)
-  {}
+  ProgressBarDisplay(Progress* progress_provider,
+                     const ProgressBarConfig<ValueType>& cfg = {})
+      : ProgressBarDisplay(provider_t<Progress>(progress_provider), cfg) {}
 
-  ProgressBarDisplay(Progress progress_provider, const ProgressBarConfig<ValueType>& cfg = {})
-    : ProgressBarDisplay(provider_t<Progress>(std::move(progress_provider)), cfg)
-  {}
+  ProgressBarDisplay(Progress progress_provider,
+                     const ProgressBarConfig<ValueType>& cfg = {})
+      : ProgressBarDisplay(provider_t<Progress>(std::move(progress_provider)),
+                           cfg) {}
 
   ~ProgressBarDisplay() { done(); }
 };
 
 /// Convenience factory function to create a shared_ptr to ProgressBarDisplay.
 /// Prefer this to constructing ProgressBarDisplay directly.
-template <typename Progress,
-          typename ProgressProvider = provider_t<Progress>,
-          typename std::enable_if_t<ReasonablyInvocableV<Progress>, bool> = true>
+template <
+    typename Progress,
+    typename ProgressProvider = provider_t<Progress>,
+    typename std::enable_if_t<ReasonablyInvocableV<Progress>, bool> = true>
 auto ProgressBar(Progress&& progress,
                  const ProgressBarConfig<value_t<ProgressProvider>>& cfg = {}) {
-  return std::make_shared<ProgressBarDisplay<Progress>>(std::forward<Progress>(progress),
-                                                            cfg);
+  return std::make_shared<ProgressBarDisplay<Progress>>(
+      std::forward<Progress>(progress), cfg);
 }
 
-template <typename Progress,
-          typename ProgressProvider = provider_t<Progress>>
+template <typename Progress, typename ProgressProvider = provider_t<Progress>>
 auto ProgressBar(Progress* progress,
                  const ProgressBarConfig<value_t<ProgressProvider>>& cfg = {}) {
   return std::make_shared<ProgressBarDisplay<Progress>>(progress, cfg);
